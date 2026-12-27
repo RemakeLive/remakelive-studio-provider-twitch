@@ -6,16 +6,16 @@ mod irc;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Map, Value};
-use std::{io, time::Duration};
+use std::{future::Future, io, time::Duration};
 use tiktools_provider_sdk::{
     api::{
         live::{
-            Capabilities, ChannelInput, LiveEventInput, LivePayload, PlatformIngestMessage,
-            SessionState, ViewerInput,
+            Capabilities, ChannelInput, LiveEventInput, LivePayload, PlatformError,
+            PlatformIngestMessage, SessionState, ViewerInput,
         },
         ProviderError,
     },
-    serve, Session,
+    serve, Request, Session,
 };
 
 const ID: &str = "org.remakelive.twitch";
@@ -25,7 +25,7 @@ const URL: &str = "wss://irc-ws.chat.twitch.tv:443";
 pub async fn run() -> io::Result<()> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     serve(ID, async |mut session, request| {
-        if let tiktools_provider_sdk::Request::Browse {
+        if let Request::Browse {
             session_cookie,
             keyword,
             offset,
@@ -36,17 +36,17 @@ pub async fn run() -> io::Result<()> {
                 .send(tiktools_provider_sdk::Frame::Rooms { result })
                 .await;
         }
-        session.subscribe(request, subscribe).await
+        subscribe(session, request, URL).await
     })
     .await
 }
 
-async fn subscribe(
-    session: &mut Session,
-    stream: String,
-    requested: String,
-) -> Result<(), ProviderError> {
-    subscribe_at(session, stream, requested, URL).await
+async fn subscribe(session: Session, request: Request, url: &str) -> io::Result<()> {
+    session
+        .subscribe_cooperative(request, async |session, stream, channel| {
+            subscribe_at(session, stream, channel, url).await
+        })
+        .await
 }
 
 async fn subscribe_at(
@@ -61,30 +61,62 @@ async fn subscribe_at(
     if !valid_login(&channel) {
         return Err(ProviderError::Task("Invalid Twitch channel".into()));
     }
+    let closed = Session::closed();
+    tokio::pin!(closed);
     let mut room = None;
-    for attempt in 0..=5 {
-        let error =
-            match session_with_url(&channel, &requested, &stream, session, &mut room, url).await {
-                Ok(()) => return Ok(()),
-                Err(error) => error,
-            };
-        if error.code != "transport" || attempt == 5 || room.is_none() {
+    let mut attempt = 0;
+    let error = loop {
+        let error = match session_with_url(
+            &channel,
+            &requested,
+            &stream,
+            session,
+            &mut room,
+            url,
+            &mut closed,
+        )
+        .await
+        {
+            Ok(()) => break None,
+            Err(error) => error,
+        };
+        if error.code == "host" {
+            return Err(ProviderError::Task(error.message));
+        }
+        if room.is_none() {
             return Err(ProviderError::Transport(error.message));
         }
+        if error.code != "transport" || attempt == 5 {
+            break Some(PlatformError {
+                code: error.code,
+                message: error.message,
+            });
+        }
         let delay = (2_000_u64 << attempt).min(60_000);
+        attempt += 1;
         session
             .ingest(vec![PlatformIngestMessage::SessionState {
                 stream: stream.clone(),
                 state: SessionState::Reconnecting,
-                reconnect_attempt: attempt + 1,
+                reconnect_attempt: attempt,
                 retry_after_ms: Some(delay),
                 error: None,
             }])
             .await
             .map_err(|_| ProviderError::Task("Host disconnected".into()))?;
-        tokio::time::sleep(Duration::from_millis(delay)).await;
+        tokio::select! {
+            biased;
+            () = &mut closed => break None,
+            () = tokio::time::sleep(Duration::from_millis(delay)) => {}
+        }
+    };
+    if room.is_some() {
+        session
+            .ingest(vec![PlatformIngestMessage::SessionEnd { stream, error }])
+            .await
+            .map_err(|_| ProviderError::Task("Host disconnected".into()))?;
     }
-    unreachable!()
+    Ok(())
 }
 
 async fn push(session: &mut Session, message: PlatformIngestMessage) -> Result<(), TwitchError> {
@@ -138,41 +170,48 @@ async fn session_with_url(
     queue: &mut Session,
     previous: &mut Option<String>,
     url: &str,
+    closed: &mut (impl Future<Output = ()> + Unpin),
 ) -> Result<(), TwitchError> {
+    // Only cancel IRC I/O. Once a message is accepted, finish each framed
+    // write to the host before acknowledging shutdown.
+    macro_rules! irc_io {
+        ($operation:expr) => {
+            tokio::select! {
+                biased;
+                () = &mut *closed => return Ok(()),
+                result = $operation => result,
+            }
+        };
+    }
     let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
         .max_message_size(Some(1024 * 1024))
         .max_frame_size(Some(1024 * 1024));
-    let (mut socket, _) = tokio::time::timeout(
+    let (mut socket, _) = irc_io!(tokio::time::timeout(
         Duration::from_secs(20),
         tokio_tungstenite::connect_async_with_config(url, Some(config), false),
-    )
-    .await
+    ))
     .map_err(|_| TwitchError::new("transport", "Twitch connection timed out"))?
     .map_err(|_| TwitchError::new("transport", "Could not connect to Twitch chat"))?;
     for command in registration_commands(channel, &anonymous_login()) {
-        socket
-            .send(tokio_tungstenite::tungstenite::Message::Text(
-                command.into(),
-            ))
-            .await
-            .map_err(|_| TwitchError::new("transport", "Twitch registration could not be sent"))?;
+        irc_io!(socket.send(tokio_tungstenite::tungstenite::Message::Text(
+            command.into(),
+        )))
+        .map_err(|_| TwitchError::new("transport", "Twitch registration could not be sent"))?;
     }
     let mut ready = false;
     loop {
-        let next = tokio::select! {
-            biased;
-
-            result = tokio::time::timeout(Duration::from_secs(300), socket.next()) => result.map_err(|_| TwitchError::new("transport", "Twitch chat heartbeat timed out"))?,
-        };
+        let next = irc_io!(tokio::time::timeout(
+            Duration::from_secs(300),
+            socket.next()
+        ))
+        .map_err(|_| TwitchError::new("transport", "Twitch chat heartbeat timed out"))?;
         let message = next
             .ok_or_else(|| TwitchError::new("transport", "Twitch closed the chat connection"))?
             .map_err(|_| TwitchError::new("transport", "Twitch chat connection interrupted"))?;
         let text = match message {
             tokio_tungstenite::tungstenite::Message::Text(text) => text,
             tokio_tungstenite::tungstenite::Message::Ping(bytes) => {
-                socket
-                    .send(tokio_tungstenite::tungstenite::Message::Pong(bytes))
-                    .await
+                irc_io!(socket.send(tokio_tungstenite::tungstenite::Message::Pong(bytes)))
                     .map_err(|_| {
                         TwitchError::new("transport", "Could not acknowledge Twitch heartbeat")
                     })?;
@@ -186,6 +225,7 @@ async fn session_with_url(
             }
             _ => continue,
         };
+        let mut replies = Vec::new();
         for line in text.split('\n').filter(|line| !line.is_empty()) {
             let Some(message) = irc::parse(line) else {
                 if !ready {
@@ -202,14 +242,7 @@ async fn session_with_url(
                 continue;
             };
             if message.command == "PING" {
-                socket
-                    .send(tokio_tungstenite::tungstenite::Message::Text(
-                        format!("PONG :{}\r\n", message.trailing.unwrap_or("tmi.twitch.tv")).into(),
-                    ))
-                    .await
-                    .map_err(|_| {
-                        TwitchError::new("transport", "Could not acknowledge Twitch heartbeat")
-                    })?;
+                replies.push(message.trailing.unwrap_or("tmi.twitch.tv"));
                 continue;
             }
             if message.command == "RECONNECT" {
@@ -250,7 +283,6 @@ async fn session_with_url(
                     ready = true;
                     continue;
                 }
-                *previous = Some(room.clone());
                 push(
                     queue,
                     PlatformIngestMessage::SessionStart {
@@ -270,6 +302,7 @@ async fn session_with_url(
                     },
                 )
                 .await?;
+                *previous = Some(room.clone());
                 ready = true;
                 continue;
             }
@@ -323,6 +356,12 @@ async fn session_with_url(
                 )
                 .await?;
             }
+        }
+        for reply in replies {
+            irc_io!(socket.send(tokio_tungstenite::tungstenite::Message::Text(
+                format!("PONG :{reply}\r\n").into(),
+            )))
+            .map_err(|_| TwitchError::new("transport", "Could not acknowledge Twitch heartbeat"))?;
         }
     }
 }
