@@ -8,6 +8,12 @@ Run `cargo test --locked` and `cargo build --locked`. Copy provider.json next to
 
 The anonymous IRC transport is experimental and may stop working. It has no write or moderation access. The host starts one process per stream and owns storage, automations and analytics. This implementation adapts the MIT-licensed Twitch reference plugin from TikTools-app.
 
+Disconnect closes the host request pipe. The provider finishes accepted chat
+and gap frames, then confirms the active stream with one `SessionEnd`. A
+disconnect before the first verified `ROOMSTATE` leaves no session to end.
+Run `cargo test --locked loopback` to exercise shutdown and reconnects through
+the SDK with a local WebSocket server.
+
 ### Guest directory
 
 A protocol v1 Browse request with an empty session cookie reads the public
