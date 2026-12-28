@@ -1,4 +1,4 @@
-//! Guest chat transport for the TikTools LIVE provider protocol.
+//! Guest chat transport for the RemakeLive Studio LIVE provider protocol.
 #![forbid(unsafe_code)]
 mod directory;
 mod emotes;
