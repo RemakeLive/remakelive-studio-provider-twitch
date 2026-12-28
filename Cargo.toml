@@ -7,7 +7,7 @@ publish = false
 
 [dependencies]
 reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls-native-roots"] }
-tiktools-provider-sdk = { git = "https://github.com/RemakeLive/tiktools-provider-sdk", rev = "ab00a48c420ff8dd180ccb7439a48d9add266afa" }
+tiktools-provider-sdk = { git = "https://github.com/RemakeLive/remakelive-studio-provider-sdk", rev = "ab00a48c420ff8dd180ccb7439a48d9add266afa" }
 serde_json = "1"
 tokio = { version = "1.54.1", features = ["rt", "macros", "time", "net"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "rustls-tls-native-roots"] }

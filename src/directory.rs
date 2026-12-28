@@ -43,7 +43,7 @@ pub(super) async fn browse(
     }
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent("TikTools/1.0 (+https://github.com/RemakeLive/TikTools-app)")
+        .user_agent("RemakeLive-Studio/1.0 (+https://github.com/RemakeLive/remakelive-studio)")
         .timeout(Duration::from_secs(7))
         .build()
         .map_err(|_| failure(Kind::Transport))?;
